@@ -124,6 +124,7 @@
 #include "../include/robot_parameters.hpp"
 #include "../include/policy_parameters.hpp"
 #include "../include/motor_gain_scaling.hpp"
+#include "../include/start_blend.hpp"
 
 // Input interface and input handlers
 #include "../include/input_interface/keyboard_handler.hpp"
@@ -347,6 +348,7 @@ class G1Deploy {
     InputInterface::UpperBodyDirect upper_body_direct_;
     std::array<float, G1_NUM_MOTOR> direct_shares_{};
     std::array<float, G1_NUM_MOTOR> direct_targets_{};
+    StartBlend<G1_NUM_MOTOR> start_blend_;  ///< Eases joint targets from the held pose into the policy's after start.
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
     std::array<double, 7> last_right_hand_action;
@@ -2236,7 +2238,8 @@ class G1Deploy {
       MotorGainScaleConfig motor_gain_scales = {},
       bool start_damped = false,
       bool stay_up = false,
-      double stand_back_deg = 0.0)
+      double stand_back_deg = 0.0,
+      double start_blend_time = 0.0)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2252,6 +2255,7 @@ class G1Deploy {
         stay_up_(stay_up),
         stand_back_(stand_back_deg * M_PI / 180.0),
         motor_gain_scales_(motor_gain_scales),
+        start_blend_(start_blend_time),
         last_action {0.0},
         last_left_hand_action {0.0},
         last_right_hand_action {0.0},
@@ -2284,6 +2288,10 @@ class G1Deploy {
       if (!direct_kd.empty()) {
         std::cout << "[INFO] Kd scales of motors sent targets directly "
                   << "(hardware indices): " << direct_kd << std::endl;
+      }
+      if (start_blend_.Duration() > 0.0) {
+        std::cout << "[INFO] Start blend: joint targets ease from the held pose into the policy's over "
+                  << start_blend_.Duration() << " s after control starts" << std::endl;
       }
       
       // Initialize ChannelFactory
@@ -3351,6 +3359,9 @@ class G1Deploy {
         motor_command_tmp.kd.at(i) = kds[i];
         motor_command_tmp.dq_target.at(i) = 0.0;
       }
+      // For a moment after control starts, ease from the targets that were
+      // being held into the policy's, so the joints are not stepped.
+      start_blend_.Apply(control_dt_, motor_command_tmp.q_target);
       apply_motor_gain_scales(motor_gain_scales_, motor_command_tmp);
       // Motors chosen with --upper-body-direct are eased onto the upper-body
       // joint targets while those are given, each as far as the input says of
@@ -4163,6 +4174,10 @@ class G1Deploy {
               warn_count++;
             }
             std::cout << "[Control] DEBUG: operator_state.start=true, transitioning to CONTROL state" << std::endl;
+            // The policy's first targets are blended in from the ones held until now.
+            if (const std::shared_ptr<const MotorCommand> held = motor_command_buffer_.GetDataWithTime().data) {
+              start_blend_.Begin(held->q_target);
+            }
             program_state_ = ProgramState::CONTROL;
           }
           break;
@@ -4489,6 +4504,8 @@ int main(int argc, char const* argv[]) {
     std::cout << "      with Kp scaled by the factor (default: none, every motor takes the policy's action)." << std::endl;
     std::cout << "      An input may say how far each joint is to be (upper_body_direct, 17 values from 0 to 1)" << std::endl;
     std::cout << "  --upper-body-direct-kd <motors>=<factor>: scale Kd of motors while they are driven that way" << std::endl;
+    std::cout << "  --start-blend-time <seconds>: ease joint targets from the held pose into the policy's over this" << std::endl;
+    std::cout << "                                long after control starts (0-10; default: 0 = switch at once)" << std::endl;
     std::cout << "  --zmq-host <host>: ZMQ server host (default: localhost)" << std::endl;
     std::cout << "  --zmq-port <port>: ZMQ server port (default: 5556)" << std::endl;
     std::cout << "  --zmq-topic <topic>: ZMQ topic/prefix (default: pose)" << std::endl;
@@ -4559,6 +4576,7 @@ int main(int argc, char const* argv[]) {
   bool start_damped = false; // --start-damped: hold the robot damped until the operator's start
   bool stay_up = false;      // --stay-up: begin limp, and hold the robot passive at the operator's stop in place of ending
   double stand_back_deg = 0.0;  // --stand-back-deg: tip the reference back about the ankles while standing still
+  double start_blend_time = 0.0; // default switches to the policy's targets at once, use --start-blend-time to ease in
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
@@ -4829,6 +4847,24 @@ int main(int argc, char const* argv[]) {
         std::cerr << "Error: --max-close-ratio requires a value argument" << std::endl;
         exit(1);
       }
+    } else if (std::string(argv[i]) == "--start-blend-time") {
+      if (i + 1 < argc) {
+        try {
+          start_blend_time = std::stod(argv[i + 1]);
+        } catch (...) {
+          std::cerr << "Error: Invalid start blend time value: " << argv[i + 1] << std::endl;
+          exit(1);
+        }
+        // Validate range [0, 10]; the negated form also rejects NaN
+        if (!(start_blend_time >= 0.0 && start_blend_time <= 10.0)) {
+          std::cerr << "Error: --start-blend-time must be between 0 and 10 seconds" << std::endl;
+          exit(1);
+        }
+        i++; // Skip the next argument since it's the time value
+      } else {
+        std::cerr << "Error: --start-blend-time requires a value argument" << std::endl;
+        exit(1);
+      }
     }
   }
 
@@ -4886,7 +4922,8 @@ int main(int argc, char const* argv[]) {
     motor_gain_scales,
     start_damped,
     stay_up,
-    stand_back_deg
+    stand_back_deg,
+    start_blend_time
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
 
