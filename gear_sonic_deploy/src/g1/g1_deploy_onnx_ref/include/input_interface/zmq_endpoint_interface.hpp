@@ -648,6 +648,7 @@ private:
         // Find expected fields by name (including frame_index for alignment)
         int joint_pos_idx = -1, joint_vel_idx = -1, body_quat_idx = -1, frame_index_idx = -1, smpl_joints_idx = -1, smpl_pose_idx = -1;
         int left_hand_joints_idx = -1, right_hand_joints_idx = -1, catch_up_idx = -1;
+        int upper_body_position_idx = -1, upper_body_direct_idx = -1;
         int token_state_idx = -1;  // Protocol v4: token-only streaming
         int heading_increment_idx = -1;
         int timestamp_monotonic_idx = -1;
@@ -664,6 +665,8 @@ private:
             else if (f.name == "smpl_pose") smpl_pose_idx = static_cast<int>(i);
             else if (f.name == "left_hand_joints") left_hand_joints_idx = static_cast<int>(i);
             else if (f.name == "right_hand_joints") right_hand_joints_idx = static_cast<int>(i);
+            else if (f.name == "upper_body_position") upper_body_position_idx = static_cast<int>(i);
+            else if (f.name == "upper_body_direct") upper_body_direct_idx = static_cast<int>(i);
             else if (f.name == "catch_up") catch_up_idx = static_cast<int>(i);
             else if (f.name == "token_state") token_state_idx = static_cast<int>(i);
             else if (f.name == "heading_increment") heading_increment_idx = static_cast<int>(i);
@@ -1745,6 +1748,50 @@ private:
             }
         }
         
+        // Upper-body joint targets for direct drive (see --upper-body-direct), and how far each
+        // joint is to be sent its own: 17 values each, shaped [17] or [1, 17]. The motion that is
+        // streamed is still what the policy is shown. A message without the targets gives none,
+        // and one without the shares gives every chosen joint its target in full.
+        auto decode_upper_body = [&](int idx, std::array<double, 17>& values) {
+            if (idx < 0) {
+                return false;
+            }
+            const auto& field = buffered_header_.fields[idx];
+            const auto& buf = buffered_buffers_[idx];
+            const bool shaped = (field.shape.size() == 1 && field.shape[0] == 17) ||
+                                (field.shape.size() == 2 && field.shape[1] == 17);
+            if (!shaped || (field.dtype != "f32" && field.dtype != "f64")) {
+                std::cerr << "[ZMQEndpointInterface] Invalid " << field.name << " (expected 17 f32 or f64)" << std::endl;
+                return false;
+            }
+            for (int j = 0; j < 17; ++j) {
+                if (field.dtype == "f32") {
+                    float val;
+                    std::memcpy(&val, buf.data() + j * sizeof(float), sizeof(float));
+                    if (needs_swap) val = byte_swap(val);
+                    values[j] = static_cast<double>(val);
+                } else {
+                    double val;
+                    std::memcpy(&val, buf.data() + j * sizeof(double), sizeof(double));
+                    if (needs_swap) val = byte_swap(val);
+                    values[j] = val;
+                }
+            }
+            return true;
+        };
+        std::array<double, 17> upper_body_values{};
+        const bool has_upper_body = decode_upper_body(upper_body_position_idx, upper_body_values);
+        if (has_upper_body) {
+            upper_body_joint_positions_.SetData(upper_body_values);
+        }
+        std::array<double, 17> upper_body_shares{};
+        const bool has_upper_body_shares = decode_upper_body(upper_body_direct_idx, upper_body_shares);
+        if (has_upper_body_shares) {
+            upper_body_direct_share_.SetData(upper_body_shares);
+        }
+        has_upper_body_direct_share_ = has_upper_body_shares;
+        has_upper_body_control_ = has_upper_body;
+
         // Handle VR 3-point tracking: set buffers when vr_position is present
         // vr_position is required to enable VR mode; orientation uses default if not provided
         // compliance is ALWAYS from keyboard-controlled values (ignoring ZMQ data)

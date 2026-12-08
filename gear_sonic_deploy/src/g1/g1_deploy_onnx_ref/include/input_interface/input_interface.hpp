@@ -377,6 +377,36 @@ public:
         return {false, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
     }
 
+    /// Upper-body joint targets that may be sent to the motors themselves, in
+    /// place of the policy's action (see --upper-body-direct), and how far each
+    /// joint is to be: 0 leaves it the policy's, 1 sends it its target.
+    struct UpperBodyDirect {
+        bool given = false;
+        std::array<double, 17> position{};
+        std::array<double, 17> share{};
+    };
+
+    /// @brief Get the upper-body targets for direct drive and each joint's share.
+    /// @return given=false when there are no targets. A source that gives targets
+    ///         and says nothing of shares gives every joint in full.
+    virtual UpperBodyDirect GetUpperBodyDirect() const {
+        UpperBodyDirect direct;
+        auto [given, position] = InputInterface::GetUpperBodyJointPositions();
+        if (!given) {
+            return direct;
+        }
+        direct.given = true;
+        direct.position = position;
+        direct.share.fill(1.0);
+        if (has_upper_body_direct_share_) {
+            auto shares = upper_body_direct_share_.GetDataWithTime();
+            if (shares.data) {
+                direct.share = *shares.data;
+            }
+        }
+        return direct;
+    }
+
     /// @brief Get upper-body joint target velocities (17 DOF, rad/s).
     /// @return {true, velocities} if upper-body data is available; {false, zeros} otherwise.
     virtual std::pair<bool, std::array<double, 17>> GetUpperBodyJointVelocities() const {
@@ -463,6 +493,7 @@ protected:
     std::atomic<bool> has_hand_joints_{false};        ///< Dex3 hand joint data available.
     std::atomic<bool> has_external_token_state_{false}; ///< External token-state vector available.
     std::atomic<bool> has_upper_body_control_{false}; ///< Upper-body 17-DOF targets available.
+    std::atomic<bool> has_upper_body_direct_share_{false}; ///< Per-joint shares for direct drive available.
 
     // ------------------------------------------------------------------
     // Thread-safe data buffers (written by input threads, read by control loop)
@@ -483,6 +514,8 @@ protected:
     DataBuffer<std::array<double, 17>> upper_body_joint_positions_;
     /// Upper-body target joint velocities (17 DOF, rad/s).
     DataBuffer<std::array<double, 17>> upper_body_joint_velocities_;
+    /// How far each upper-body joint's target is to be sent to its motor directly (17, 0 to 1).
+    DataBuffer<std::array<double, 17>> upper_body_direct_share_;
     
     /// Left-hand Dex3 joint positions (7 DOF).
     DataBuffer<std::array<double, 7>> left_hand_joint_;

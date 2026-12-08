@@ -46,6 +46,8 @@
  *   --policy-fp16         | Use FP16 for policy TensorRT engine
  *   --motor-kp-scale      | Scale selected hardware motor Kp gains
  *   --motor-kd-scale      | Scale selected hardware motor Kd gains
+ *   --upper-body-direct   | Send selected upper-body motors their given joint targets, not the policy's action
+ *   --upper-body-direct-kd | Scale Kd of the motors driven that way
  */
 #include <cmath>
 #include <cuda_runtime_api.h>
@@ -299,6 +301,17 @@ class G1Deploy {
     static constexpr std::chrono::milliseconds LOW_STATE_ABSENT_THRESHOLD{500};
     ProgramState program_state_;
     MotorGainScaleConfig motor_gain_scales_;
+    /// Time over which a motor chosen with --upper-body-direct is eased onto
+    /// the upper-body joint targets once they are given, and back onto the
+    /// policy's action once they stop.
+    static constexpr double DIRECT_EASE_S = 0.5;
+    /// The upper-body targets for direct drive as the input interface has
+    /// them this tick; how far each motor follows its target (0: the policy's
+    /// action, 1: the target); and the targets last given. The last two are by
+    /// hardware motor index.
+    InputInterface::UpperBodyDirect upper_body_direct_;
+    std::array<float, G1_NUM_MOTOR> direct_shares_{};
+    std::array<float, G1_NUM_MOTOR> direct_targets_{};
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
     std::array<double, 7> last_right_hand_action;
@@ -2213,6 +2226,19 @@ class G1Deploy {
         std::cout << "[INFO] Motor Kd scales (hardware indices): "
                   << kd_scales << std::endl;
       }
+      const auto direct_kp =
+          format_motor_gain_scales(motor_gain_scales_.direct_kp);
+      const auto direct_kd =
+          format_motor_gain_scales(motor_gain_scales_.direct_kd);
+      if (!direct_kp.empty()) {
+        std::cout << "[INFO] Motors sent given upper-body targets directly, "
+                  << "and their Kp scales (hardware indices): " << direct_kp
+                  << std::endl;
+      }
+      if (!direct_kd.empty()) {
+        std::cout << "[INFO] Kd scales of motors sent targets directly "
+                  << "(hardware indices): " << direct_kd << std::endl;
+      }
       
       // Initialize ChannelFactory
       ChannelFactory::Instance()->Init(0, networkInterface);
@@ -3006,6 +3032,7 @@ class G1Deploy {
       std::tie(has_right_hand_data_, right_hand_joint_buffer_) = input_interface_->GetHandPose(false);
       std::tie(has_upper_body_data_, upper_body_joint_positions_buffer_) = input_interface_->GetUpperBodyJointPositions();
       std::tie(std::ignore, upper_body_joint_velocities_buffer_) = input_interface_->GetUpperBodyJointVelocities();
+      upper_body_direct_ = input_interface_->GetUpperBodyDirect();
 
       auto last_update_time = input_interface_->GetLastUpdateTime();
       if (last_update_time.has_value()) {
@@ -3162,6 +3189,27 @@ class G1Deploy {
         motor_command_tmp.dq_target.at(i) = 0.0;
       }
       apply_motor_gain_scales(motor_gain_scales_, motor_command_tmp);
+      // Motors chosen with --upper-body-direct are eased onto the upper-body
+      // joint targets while those are given, each as far as the input says of
+      // its joint (in full if it says nothing of shares), and back onto the
+      // policy's action once they stop. The targets last given are kept for
+      // the ease back: the input interface has none once they stop.
+      std::array<float, G1_NUM_MOTOR> direct_wanted{};
+      if (upper_body_direct_.given) {
+        for (size_t i = 0; i < 17; i++) {
+          const int motor = upper_body_joint_isaaclab_order_in_mujoco_index[i];
+          direct_targets_[motor] = static_cast<float>(upper_body_direct_.position[i]);
+          direct_wanted[motor] = std::clamp(
+              static_cast<float>(upper_body_direct_.share[i]), 0.0F, 1.0F);
+        }
+      }
+      const float direct_step = static_cast<float>(control_dt_ / DIRECT_EASE_S);
+      for (int motor = 0; motor < G1_NUM_MOTOR; ++motor) {
+        direct_shares_[motor] += std::clamp(
+            direct_wanted[motor] - direct_shares_[motor], -direct_step, direct_step);
+      }
+      apply_direct_targets(motor_gain_scales_, direct_targets_, direct_shares_,
+                           motor_command_tmp);
       motor_command_buffer_.SetData(motor_command_tmp);
       return true;
     }
@@ -4174,6 +4222,11 @@ int main(int argc, char const* argv[]) {
     std::cout << "  --policy-precision <16|32>: specify precision to run the policy model at (default: 32)" << std::endl;
     std::cout << "  --motor-kp-scale <motors>=<factor>: scale Kp for hardware motor indices/ranges" << std::endl;
     std::cout << "  --motor-kd-scale <motors>=<factor>: scale Kd for hardware motor indices/ranges" << std::endl;
+    std::cout << "  --upper-body-direct <motors>=<factor>: while upper-body joint targets are given, send those" << std::endl;
+    std::cout << "      upper-body motors (12-28) the targets themselves in place of the policy's action," << std::endl;
+    std::cout << "      with Kp scaled by the factor (default: none, every motor takes the policy's action)." << std::endl;
+    std::cout << "      An input may say how far each joint is to be (upper_body_direct, 17 values from 0 to 1)" << std::endl;
+    std::cout << "  --upper-body-direct-kd <motors>=<factor>: scale Kd of motors while they are driven that way" << std::endl;
     std::cout << "  --zmq-host <host>: ZMQ server host (default: localhost)" << std::endl;
     std::cout << "  --zmq-port <port>: ZMQ server port (default: 5556)" << std::endl;
     std::cout << "  --zmq-topic <topic>: ZMQ topic/prefix (default: pose)" << std::endl;
@@ -4396,6 +4449,16 @@ int main(int argc, char const* argv[]) {
       if (!parse_motor_gain_scale_flag(argc, argv, i, motor_gain_scales.kd)) {
         return 1;
       }
+    } else if (std::string(argv[i]) == "--upper-body-direct") {
+      if (!parse_motor_gain_scale_flag(argc, argv, i,
+                                       motor_gain_scales.direct_kp)) {
+        return 1;
+      }
+    } else if (std::string(argv[i]) == "--upper-body-direct-kd") {
+      if (!parse_motor_gain_scale_flag(argc, argv, i,
+                                       motor_gain_scales.direct_kd)) {
+        return 1;
+      }
     } else if (std::string(argv[i]) == "--enable-csv-logs") {
       enableCsvLogs = true;
       std::cout << "[INFO] CSV logging enabled" << std::endl;
@@ -4473,6 +4536,27 @@ int main(int argc, char const* argv[]) {
         std::cerr << "Error: --max-close-ratio requires a value argument" << std::endl;
         exit(1);
       }
+    }
+  }
+
+  // Only the upper-body motors are given joint targets, so only they can be
+  // driven by them; and a direct Kd factor says nothing without a direct Kp
+  // factor, which is what chooses a motor.
+  std::array<bool, G1_NUM_MOTOR> has_given_target{};
+  for (int motor : upper_body_joint_isaaclab_order_in_mujoco_index) {
+    has_given_target[motor] = true;
+  }
+  for (int motor = 0; motor < G1_NUM_MOTOR; ++motor) {
+    if (motor_gain_scales.direct_kp[motor] && !has_given_target[motor]) {
+      std::cerr << "Error: invalid --upper-body-direct: motor " << motor
+                << " is not an upper-body motor" << std::endl;
+      return 1;
+    }
+    if (motor_gain_scales.direct_kd[motor] &&
+        !motor_gain_scales.direct_kp[motor]) {
+      std::cerr << "Error: invalid --upper-body-direct-kd: motor " << motor
+                << " is not chosen with --upper-body-direct" << std::endl;
+      return 1;
     }
   }
 

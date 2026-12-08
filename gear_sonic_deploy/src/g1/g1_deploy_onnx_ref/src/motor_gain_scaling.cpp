@@ -180,3 +180,20 @@ void apply_motor_gain_scales(const MotorGainScaleConfig& config,
     }
   }
 }
+
+void apply_direct_targets(const MotorGainScaleConfig& config,
+                          std::span<const float, G1_NUM_MOTOR> targets,
+                          std::span<const float, G1_NUM_MOTOR> shares,
+                          MotorCommand& command) {
+  for (int index = 0; index < G1_NUM_MOTOR; ++index) {
+    if (!config.direct_kp[index]) {
+      continue;
+    }
+    const float share = shares[index];
+    command.q_target[index] +=
+        share * (targets[index] - command.q_target[index]);
+    command.kp[index] *= 1.0F + share * (*config.direct_kp[index] - 1.0F);
+    command.kd[index] *=
+        1.0F + share * (config.direct_kd[index].value_or(1.0F) - 1.0F);
+  }
+}

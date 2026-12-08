@@ -430,6 +430,13 @@ class ZMQManager : public InputInterface {
       return InputInterface::GetHandPose(is_left);
     }
 
+    UpperBodyDirect GetUpperBodyDirect() const override {
+      if ((active_mode_ == ManagedMode::STREAMED_MOTION || (!is_planner_ready_ && switch_from_teleop_to_planner_)) && pose_interface_) {
+        return pose_interface_->GetUpperBodyDirect();
+      }
+      return InputInterface::GetUpperBodyDirect();
+    }
+
     std::pair<bool, std::vector<double>> GetExternalTokenState() const override {
       if ((active_mode_ == ManagedMode::STREAMED_MOTION || (!is_planner_ready_ && switch_from_teleop_to_planner_)) && pose_interface_) {
         return pose_interface_->GetExternalTokenState();
@@ -774,6 +781,7 @@ class ZMQManager : public InputInterface {
       int mode_idx = -1, movement_idx = -1, facing_idx = -1;
       int speed_idx = -1, height_idx = -1;
       int upper_body_position_idx = -1, upper_body_velocity_idx = -1;
+      int upper_body_direct_idx = -1;
       int left_hand_joints_idx = -1, right_hand_joints_idx = -1;
       int vr_position_idx = -1, vr_orientation_idx = -1, vr_compliance_idx = -1;
 
@@ -786,6 +794,7 @@ class ZMQManager : public InputInterface {
         else if (f.name == "height") height_idx = static_cast<int>(i);
         else if (f.name == "upper_body_position") upper_body_position_idx = static_cast<int>(i);
         else if (f.name == "upper_body_velocity") upper_body_velocity_idx = static_cast<int>(i);
+        else if (f.name == "upper_body_direct") upper_body_direct_idx = static_cast<int>(i);
         else if (f.name == "left_hand_joints") left_hand_joints_idx = static_cast<int>(i);
         else if (f.name == "right_hand_joints") right_hand_joints_idx = static_cast<int>(i);
         else if (f.name == "vr_position") vr_position_idx = static_cast<int>(i);
@@ -912,6 +921,38 @@ class ZMQManager : public InputInterface {
         // Push into upper-body position buffer
         upper_body_joint_positions_.SetData(upper_body_position_data);
       }
+
+      // Optional: upper_body_direct (17 values, decode based on dtype): how far
+      // each upper-body joint's target is to be sent to its motor directly, where
+      // --upper-body-direct chose the motor. A message without it says nothing
+      // of shares, and every chosen joint is sent its target in full.
+      if (upper_body_direct_idx >= 0) {
+        const auto& ub_direct_buf = bufs[upper_body_direct_idx];
+        const auto& ub_direct_field = hdr.fields[upper_body_direct_idx];
+
+        std::array<double, 17> upper_body_direct_data{};
+        if (ub_direct_field.dtype == "f32") {
+          for (int i = 0; i < 17; ++i) {
+            float val;
+            std::memcpy(&val,
+                        static_cast<const uint8_t*>(ub_direct_buf.data) + i * sizeof(float),
+                        sizeof(float));
+            if (needs_swap) val = byte_swap(val);
+            upper_body_direct_data[i] = static_cast<double>(val);
+          }
+        } else { // f64 or default
+          for (int i = 0; i < 17; ++i) {
+            double val;
+            std::memcpy(&val,
+                        static_cast<const uint8_t*>(ub_direct_buf.data) + i * sizeof(double),
+                        sizeof(double));
+            if (needs_swap) val = byte_swap(val);
+            upper_body_direct_data[i] = val;
+          }
+        }
+        upper_body_direct_share_.SetData(upper_body_direct_data);
+      }
+      has_upper_body_direct_share_ = upper_body_direct_idx >= 0;
 
       // Optional: upper_body_velocity (17 DOF, decode based on dtype)
       if (upper_body_velocity_idx >= 0) {
