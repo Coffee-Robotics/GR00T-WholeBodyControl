@@ -24,6 +24,13 @@
  *
  *   INIT → WAIT_FOR_CONTROL → CONTROL
  *
+ *   With --start-damped:  DAMPED → INIT → WAIT_FOR_CONTROL → CONTROL
+ *
+ *   - **DAMPED** (only with --start-damped): hold every motor at zero torque
+ *     with damping only, as Stop() leaves the robot, until the operator's
+ *     "start" arrives; then INIT, and the start is acted on once the robot
+ *     stands.  The program exits with status 75 when the operator's "stop"
+ *     ended it, so that a launcher can start it again, damped.
  *   - **INIT**: Wait for a valid LowState message from the robot.
  *   - **WAIT_FOR_CONTROL**: Robot is ready; wait for operator "start" signal.
  *   - **CONTROL**: Active policy execution – gather observations, infer actions,
@@ -57,6 +64,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <array>
+#include <atomic>
 #include <vector>
 #include <algorithm>
 #include <chrono>
@@ -170,7 +178,7 @@ using namespace unitree_hg::msg::dds_;
 class G1Deploy {
   private:
     /// State machine for the control loop lifecycle.
-    enum class ProgramState { INIT, WAIT_FOR_CONTROL, CONTROL };
+    enum class ProgramState { INIT, WAIT_FOR_CONTROL, CONTROL, DAMPED };
     
     // =========================================================================
     // Core timing, mode, and counters
@@ -300,6 +308,9 @@ class G1Deploy {
     static constexpr std::chrono::milliseconds LOW_STATE_LATE_THRESHOLD{50};
     static constexpr std::chrono::milliseconds LOW_STATE_ABSENT_THRESHOLD{500};
     ProgramState program_state_;
+    bool start_damped_;                                       ///< --start-damped: begin in DAMPED, not INIT.
+    std::atomic<bool> start_requested_while_damped_{false};  ///< Set by Input(), read by Control().
+    bool damped_announced_ = false;
     MotorGainScaleConfig motor_gain_scales_;
     /// Time over which a motor chosen with --upper-body-direct is eased onto
     /// the upper-body joint targets once they are given, and back onto the
@@ -2193,7 +2204,8 @@ class G1Deploy {
       bool enable_motion_recording = false,
       std::array<double, 3> initial_compliance = {0.05, 0.05, 0.0},
       double initial_max_close_ratio = 1.0,
-      MotorGainScaleConfig motor_gain_scales = {})
+      MotorGainScaleConfig motor_gain_scales = {},
+      bool start_damped = false)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2204,7 +2216,8 @@ class G1Deploy {
         mode_pr_(Mode::PR),
         mode_machine_(0),
         disable_crc_check_(disable_crc_check),
-        program_state_(ProgramState::INIT),
+        program_state_(start_damped ? ProgramState::DAMPED : ProgramState::INIT),
+        start_damped_(start_damped),
         motor_gain_scales_(motor_gain_scales),
         last_action {0.0},
         last_left_hand_action {0.0},
@@ -2739,6 +2752,11 @@ class G1Deploy {
 
       // Publish Dex3 hand commands at the same publish cadence
       dex3_hands_.writeOnce();
+    }
+
+    /// Whether the operator's own stop request ended control (see --start-damped).
+    bool StoppedByOperator() const {
+      return input_interface_ && input_interface_->StopRequested();
     }
 
     /// Gracefully stop all threads and send a damping-only command.
@@ -3497,6 +3515,17 @@ class G1Deploy {
       
       // Update input interface (poll for new data)
       input_interface_->update();
+
+      // Held damped (--start-damped): the operator's start is only noted here.
+      // handle_input() is not run until the robot stands (WAIT_FOR_CONTROL), so
+      // that the start is acted on exactly as it is without the flag: with the
+      // robot standing at its default angles.
+      if (start_damped_ && program_state_ == ProgramState::DAMPED) {
+        input_interface_->ClearStopRequest();
+        if (input_interface_->StartRequested()) { start_requested_while_damped_ = true; }
+        return;
+      }
+      if (start_damped_ && program_state_ == ProgramState::INIT) { return; }
       
       // Handle input using the interface - input handler updates everything directly
       const std::shared_ptr<const LowState_> low_state_data = low_state_buffer_.GetDataWithTime().data;
@@ -3883,6 +3912,27 @@ class G1Deploy {
       if (operator_state.stop) { return; }
 
       switch (program_state_) {
+        case ProgramState::DAMPED:
+          // Held damped until the operator asks for a start (--start-damped):
+          // zero torque and damping only, as Stop() leaves the robot.  Nothing
+          // is commanded before the robot has been heard from, as in INIT.
+          if (!low_state_buffer_.GetDataWithTime().data) {
+            std::cout << "LowState is not available, waiting for robot to be ready" << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            break;
+          }
+          CreateDampingCommand();
+          if (!damped_announced_) {
+            damped_announced_ = true;
+            std::cout << "Damped: waiting for start" << std::endl;
+          }
+          if (start_requested_while_damped_) {
+            std::cout << "[Control] Start requested while damped: moving to the default pose" << std::endl;
+            time_ = 0.0;
+            program_state_ = ProgramState::INIT;
+          }
+          break;
+
         case ProgramState::INIT:
           if (!InitControl()) {
             std::cout << "LowState is not available, waiting for robot to be ready" << std::endl;
@@ -4240,6 +4290,8 @@ int main(int argc, char const* argv[]) {
     std::cout << "  --set-compliance <value>: set initial VR 3-point compliance (0.01=rigid, 0.5=compliant; default: [0.5, 0.5, 0.0])" << std::endl;
     std::cout << "                                 Can specify 1 value (both hands) or 3 values (left_wrist,right_wrist,head)" << std::endl;
     std::cout << "                                 Keyboard controls: g/h = left hand +/- 0.1, b/v = right hand +/- 0.1" << std::endl;
+    std::cout << "  --start-damped: hold the robot damped (zero torque, damping only) until the operator's start, in place of" << std::endl;
+    std::cout << "                  moving to the default pose at once; exit with status 75 when the operator's stop ended it" << std::endl;
     std::cout << "  --max-close-ratio <value>: set initial hand max close ratio (0.2-1.0; default: 1.0 = full closure)" << std::endl;
     std::cout << "                             0.2 = limited (80% open), 1.0 = full closure allowed" << std::endl;
     std::cout << "                             Keyboard controls: x/c = +/- 0.1 (always available)" << std::endl;
@@ -4287,6 +4339,7 @@ int main(int argc, char const* argv[]) {
   std::array<double, 3> initial_compliance = {0.5, 0.5, 0.0}; // initial compliance is 0.5 for both hands (keyboard controllable)
   double initial_max_close_ratio = 1.0; // default allows full closure, use --max-close-ratio to limit
   MotorGainScaleConfig motor_gain_scales;
+  bool start_damped = false; // --start-damped: hold the robot damped until the operator's start
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
@@ -4459,6 +4512,8 @@ int main(int argc, char const* argv[]) {
                                        motor_gain_scales.direct_kd)) {
         return 1;
       }
+    } else if (std::string(argv[i]) == "--start-damped") {
+      start_damped = true;
     } else if (std::string(argv[i]) == "--enable-csv-logs") {
       enableCsvLogs = true;
       std::cout << "[INFO] CSV logging enabled" << std::endl;
@@ -4590,7 +4645,8 @@ int main(int argc, char const* argv[]) {
     enableMotionRecording,
     initial_compliance,
     initial_max_close_ratio,
-    motor_gain_scales
+    motor_gain_scales,
+    start_damped
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
   
@@ -4615,5 +4671,7 @@ int main(int argc, char const* argv[]) {
   std::cout << "[DEBUG] Waiting for cleanup..." << std::endl;
   sleep(0.5);
   std::cout << "[DEBUG] Program exiting normally..." << std::endl;
-  return 0;
+  // With --start-damped, say by the exit status when it was the operator's stop
+  // that ended it: a launcher can then start it again, held damped.
+  return (start_damped && custom.StoppedByOperator()) ? 75 : 0;
 }

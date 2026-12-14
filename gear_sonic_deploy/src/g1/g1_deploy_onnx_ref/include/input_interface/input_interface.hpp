@@ -111,6 +111,23 @@ public:
     // ------------------------------------------------------------------
 
     /// @return The InputType tag for this concrete implementation.
+    // ------------------------------------------------------------------
+    // Start / stop requests (optional)
+    // ------------------------------------------------------------------
+
+    /// Whether the operator has asked for the policy to start.  Read while the
+    /// robot is held damped (--start-damped), where handle_input() is not run.
+    /// Interfaces that cannot say return false.
+    virtual bool StartRequested() const { return false; }
+
+    /// Whether the operator has asked for the policy to stop, as opposed to an
+    /// error or an emergency stop having ended it.
+    virtual bool StopRequested() const { return false; }
+
+    /// Drop a pending stop request.  Called while the robot is held damped:
+    /// nothing is running that a stop could end.
+    virtual void ClearStopRequest() {}
+
     virtual InputType GetType() {
       return type_;
     }

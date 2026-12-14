@@ -296,6 +296,11 @@ class ZMQManager : public InputInterface {
       }
     }
 
+    // Start / stop requests from the command topic, for --start-damped.
+    bool StartRequested() const override { return start_control_; }
+    bool StopRequested() const override { return stop_control_; }
+    void ClearStopRequest() override { stop_control_ = false; }
+
     void handle_input(MotionDataReader& motion_reader,
                       std::shared_ptr<const MotionSequence>& current_motion,
                       int& current_frame,
