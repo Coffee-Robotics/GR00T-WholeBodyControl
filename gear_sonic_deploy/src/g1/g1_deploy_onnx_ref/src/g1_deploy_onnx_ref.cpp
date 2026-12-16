@@ -31,6 +31,15 @@
  *     "start" arrives; then INIT, and the start is acted on once the robot
  *     stands.  The program exits with status 75 when the operator's "stop"
  *     ended it, so that a launcher can start it again, damped.
+ *
+ *   With --stay-up:  LIMP ⇄ DAMPED → INIT → WAIT_FOR_CONTROL → CONTROL → DAMPED or LIMP → ...
+ *
+ *   - **LIMP** (only with --stay-up, and where it begins): every motor at zero
+ *     torque with no damping.  With --stay-up the operator's "stop" does not
+ *     end the program: it ends the run (EndRun) and holds the robot DAMPED, or
+ *     LIMP if the stop says so, until the next "start", which is acted on as
+ *     in a program that has just started.  A stop while passive changes
+ *     between the two.  Errors and emergency stops end the program as ever.
  *   - **INIT**: Wait for a valid LowState message from the robot.
  *   - **WAIT_FOR_CONTROL**: Robot is ready; wait for operator "start" signal.
  *   - **CONTROL**: Active policy execution – gather observations, infer actions,
@@ -63,6 +72,7 @@
 #include <sched.h>
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <vector>
 #include <algorithm>
 #include <chrono>
@@ -176,7 +186,7 @@ using namespace unitree_hg::msg::dds_;
 class G1Deploy {
   private:
     /// State machine for the control loop lifecycle.
-    enum class ProgramState { INIT, WAIT_FOR_CONTROL, CONTROL, DAMPED };
+    enum class ProgramState { INIT, WAIT_FOR_CONTROL, CONTROL, DAMPED, LIMP };
     
     // =========================================================================
     // Core timing, mode, and counters
@@ -309,6 +319,13 @@ class G1Deploy {
     bool start_damped_;                                       ///< --start-damped: begin in DAMPED, not INIT.
     std::atomic<bool> start_requested_while_damped_{false};  ///< Set by Input(), read by Control().
     bool damped_announced_ = false;
+    // --stay-up: the operator's stop ends the run, not the program (see EndRun).
+    bool stay_up_;                                  ///< --stay-up: begin LIMP; a stop holds the robot passive.
+    static constexpr int kHoldDamped = 1;
+    static constexpr int kHoldLimp = 2;
+    std::atomic<int> passive_request_{0};           ///< Set by Input(), acted on by Control(): 0, kHoldDamped or kHoldLimp.
+    std::atomic<bool> arm_pending_{false};          ///< A start asked for while passive, until handle_input() has acted on it.
+    bool is_using_encoder_at_start_ = false;        ///< is_using_encoder_ as the constructor left it.
     MotorGainScaleConfig motor_gain_scales_;
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
@@ -2192,7 +2209,8 @@ class G1Deploy {
       std::array<double, 3> initial_compliance = {0.05, 0.05, 0.0},
       double initial_max_close_ratio = 1.0,
       MotorGainScaleConfig motor_gain_scales = {},
-      bool start_damped = false)
+      bool start_damped = false,
+      bool stay_up = false)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2203,8 +2221,9 @@ class G1Deploy {
         mode_pr_(Mode::PR),
         mode_machine_(0),
         disable_crc_check_(disable_crc_check),
-        program_state_(start_damped ? ProgramState::DAMPED : ProgramState::INIT),
-        start_damped_(start_damped),
+        program_state_(stay_up ? ProgramState::LIMP : start_damped ? ProgramState::DAMPED : ProgramState::INIT),
+        start_damped_(start_damped && !stay_up),
+        stay_up_(stay_up),
         motor_gain_scales_(motor_gain_scales),
         last_action {0.0},
         last_left_hand_action {0.0},
@@ -2622,6 +2641,8 @@ class G1Deploy {
         std::cout << "Total output interfaces initialized: " << output_interfaces_.size() << std::endl;
       }
 
+      is_using_encoder_at_start_ = is_using_encoder_;
+
       // create threads
       input_thread_ptr_ = CreateRecurrentThreadEx("Input", UT_CPU_ID_NONE, input_dt_ * 1e6, &G1Deploy::Input, this);
       command_writer_ptr_ = CreateRecurrentThreadEx("command_writer", UT_CPU_ID_NONE, publish_dt_ * 1e6,
@@ -2767,6 +2788,107 @@ class G1Deploy {
         motor_command_tmp.kd.at(i) = 8;
       }
       motor_command_buffer_.SetData(motor_command_tmp);
+    }
+
+    /// Write a zero-torque command with no damping: every motor let go (--stay-up, LIMP).
+    void CreateLimpCommand() {
+      MotorCommand motor_command_tmp;
+      for (int i = 0; i < G1_NUM_MOTOR; ++i) {
+        motor_command_tmp.tau_ff.at(i) = 0.0;
+        motor_command_tmp.q_target.at(i) = 0.0;
+        motor_command_tmp.dq_target.at(i) = 0.0;
+        motor_command_tmp.kp.at(i) = 0;
+        motor_command_tmp.kd.at(i) = 0;
+      }
+      motor_command_buffer_.SetData(motor_command_tmp);
+    }
+
+    /// Whether the control loop is holding the robot passive.
+    bool Passive() const {
+      return program_state_ == ProgramState::LIMP || program_state_ == ProgramState::DAMPED;
+    }
+
+    /// The control loop's state by name, for publish_mode().
+    const char* ModeName() const {
+      switch (program_state_) {
+        case ProgramState::LIMP: return "limp";
+        case ProgramState::DAMPED: return "damped";
+        case ProgramState::INIT: return "rising";
+        case ProgramState::WAIT_FOR_CONTROL: return "stood";
+        default: return "running";
+      }
+    }
+
+    /**
+     * @brief End the run in progress and hold the robot passive (--stay-up).
+     *
+     * Called by the Control thread when the operator has asked for a stop: the
+     * robot is commanded limp or damped at once, and everything a run changes
+     * is put back as it is in a program that has just started, so that the next
+     * start goes INIT → WAIT_FOR_CONTROL → CONTROL exactly as a first one does.
+     * The input interface's own state is reset by the Input thread, which saw
+     * the stop (ResetForNewRun), before it asks for this.
+     *
+     * What a first start relies on, and is restored here: no start latched and
+     * nothing playing; the reference motion at frame 0 as the current motion;
+     * the planner neither enabled nor initialised (the Planner thread clears
+     * `initialized` again on its next tick should it have been in the middle of
+     * initialising); the heading to be taken afresh; the planner's movement
+     * command at its default; the observation history empty, so that it is
+     * padded with zeros, and the last action zero; no token state.
+     *
+     * Called when already passive, it only changes between limp and damped.
+     */
+    void EndRun(bool limp) {
+      const bool was_passive = Passive();
+      // The motors first: the policy's last command is not sent again.
+      if (limp) { CreateLimpCommand(); } else { CreateDampingCommand(); }
+      program_state_ = limp ? ProgramState::LIMP : ProgramState::DAMPED;
+      damped_announced_ = false;
+      if (was_passive) { return; }
+
+      if (planner_) {
+        planner_->planner_state_.enabled = false;
+        planner_->planner_state_.initialized = false;
+      }
+      {
+        std::lock_guard<std::mutex> lock(current_motion_mutex_);
+        operator_state.start = false;
+        operator_state.play = false;
+        if (!motion_reader_.motions.empty()) {
+          motion_reader_.current_motion_index_ = 0;
+          current_motion_ = motion_reader_.GetMotionShared(motion_reader_.current_motion_index_);
+        }
+        current_frame_ = 0;
+        saved_frame_for_observation_window_ = 0;
+        reinitialize_heading_ = true;
+      }
+      heading_state_buffer_.Clear();
+      movement_state_buffer_.SetData(MovementState());
+      last_movement_state_ = MovementState(static_cast<int>(LocomotionMode::IDLE), {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, -1.0f, -1.0f);
+      replan_interval_counter_ = 0.0f;
+      idle_readapt_stored_ = false;
+      idle_readapt_state_ = IdleReadaptState::IDLE;
+      for (auto& motion : motion_reader_.motions) { motion->SetEncodeMode(initial_encoder_mode_); }
+      planner_motion_->SetEncodeMode(initial_encoder_mode_);
+
+      // What the policy remembers of the run.
+      if (state_logger_) { state_logger_->ClearHistory(); }
+      last_action.fill(0.0);
+      last_left_hand_action.fill(0.0);
+      last_right_hand_action.fill(0.0);
+      std::fill(token_state_data_.begin(), token_state_data_.end(), 0.0);
+      first_token_received_ = false;
+      last_token_time_.reset();
+      is_using_encoder_ = is_using_encoder_at_start_;
+      last_logged_encoder_mode_ = -999;
+
+      // Recording and warnings that belong to the run.
+      if (zmq_motion_recorder_.IsActive()) { zmq_motion_recorder_.Finalize(); }
+      streaming_data_delay_rolling_stats_.clear();
+      streaming_data_absent_debouncer_ = CounterDebouncer{100, 500, 50, 1};
+      if (audio_thread_) { audio_thread_->SetCommand(AudioCommand{}); }
+      std::cout << "[Control] The run is ended: the robot is " << (limp ? "limp" : "held damped") << std::endl;
     }
 
     /**
@@ -3478,6 +3600,35 @@ class G1Deploy {
         return;
       }
       if (start_damped_ && program_state_ == ProgramState::INIT) { return; }
+
+      // Staying up (--stay-up): the operator's stop is not the end of the program.
+      // It is never handed to handle_input(), which would end it; the Control
+      // thread ends the run and holds the robot as the stop says (EndRun).  A
+      // start asked for while the robot is passive is noted, and acted on by
+      // handle_input() once the robot stands, as in a program just started.
+      if (stay_up_) {
+        const bool passive = Passive();
+        if (input_interface_->StopRequested()) {
+          const int hold = input_interface_->StopAsksLimp() ? kHoldLimp : kHoldDamped;
+          input_interface_->ClearStopRequest();
+          if (!passive) { input_interface_->ResetForNewRun(); }
+          arm_pending_ = false;
+          passive_request_ = hold;
+          return;
+        }
+        if (passive_request_ != 0) { return; }      // the Control thread has yet to end the run
+        if (passive) {
+          if (input_interface_->StartRequested() && !arm_pending_) {
+            input_interface_->ResetForNewRun();     // nothing that arrived while passive is left to be read
+            arm_pending_ = true;
+          }
+          return;
+        }
+        if (program_state_ == ProgramState::INIT) { return; }
+        if (program_state_ == ProgramState::WAIT_FOR_CONTROL && arm_pending_.exchange(false)) {
+          input_interface_->InjectStart();
+        }
+      }
       
       // Handle input using the interface - input handler updates everything directly
       const std::shared_ptr<const LowState_> low_state_data = low_state_buffer_.GetDataWithTime().data;
@@ -3863,23 +4014,48 @@ class G1Deploy {
     void Control() {
       if (operator_state.stop) { return; }
 
+      if (stay_up_) {
+        // The operator's stop, seen by the Input thread: end the run and hold the
+        // robot as asked.  The request is cleared only once that is done, and only
+        // if it has not been changed meanwhile, so that Input() acts on nothing in
+        // between and no later request is lost.
+        int hold = passive_request_.load();
+        if (hold != 0) {
+          EndRun(hold == kHoldLimp);
+          passive_request_.compare_exchange_strong(hold, 0);
+        }
+        for (auto& oi : output_interfaces_) { if (oi) oi->publish_mode(ModeName()); }
+      }
+
       switch (program_state_) {
+        case ProgramState::LIMP:
         case ProgramState::DAMPED:
-          // Held damped until the operator asks for a start (--start-damped):
-          // zero torque and damping only, as Stop() leaves the robot.  Nothing
-          // is commanded before the robot has been heard from, as in INIT.
+          // Held passive until the operator asks for a start: damped (zero torque
+          // and damping only, as Stop() leaves the robot; --start-damped, and
+          // --stay-up after a stop) or limp (no damping either; --stay-up, where
+          // it begins).  Nothing is commanded before the robot has been heard
+          // from, as in INIT.
           if (!low_state_buffer_.GetDataWithTime().data) {
             std::cout << "LowState is not available, waiting for robot to be ready" << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             break;
           }
-          CreateDampingCommand();
+          if (program_state_ == ProgramState::LIMP) { CreateLimpCommand(); } else { CreateDampingCommand(); }
+          if (stay_up_) {
+            // The hands with the body: let go altogether while limp, and held
+            // open at their usual gains while damped, as a program just started
+            // has them.  Nothing a run last asked of them is kept.
+            const bool limp = program_state_ == ProgramState::LIMP;
+            dex3_hands_.open(true, limp ? 0.0 : 1.5, limp ? 0.0 : 0.1);
+            dex3_hands_.open(false, limp ? 0.0 : 1.5, limp ? 0.0 : 0.1);
+          }
           if (!damped_announced_) {
             damped_announced_ = true;
-            std::cout << "Damped: waiting for start" << std::endl;
+            std::cout << (program_state_ == ProgramState::LIMP ? "Limp" : "Damped") << ": waiting for start" << std::endl;
           }
-          if (start_requested_while_damped_) {
-            std::cout << "[Control] Start requested while damped: moving to the default pose" << std::endl;
+          if (start_requested_while_damped_ || (stay_up_ && arm_pending_ && passive_request_ == 0)) {
+            std::cout << "[Control] Start requested while passive: moving to the default pose" << std::endl;
+            start_requested_while_damped_ = false;
             time_ = 0.0;
             program_state_ = ProgramState::INIT;
           }
@@ -4194,6 +4370,10 @@ static bool parse_motor_gain_scale_flag(
  * All other arguments are optional flags (see --help for full list).
  * The main loop sleeps until the operator issues a stop signal or ROS2 shuts down.
  */
+/// Set by SIGINT / SIGTERM when the program was started with --stay-up.
+static volatile std::sig_atomic_t g_quit_requested = 0;
+static void NoteQuitRequest(int) { g_quit_requested = 1; }
+
 int main(int argc, char const* argv[]) {
   std::cout << "[DEBUG] Program starting..." << std::endl;
   if (argc < 4) {
@@ -4239,6 +4419,8 @@ int main(int argc, char const* argv[]) {
     std::cout << "                                 Keyboard controls: g/h = left hand +/- 0.1, b/v = right hand +/- 0.1" << std::endl;
     std::cout << "  --start-damped: hold the robot damped (zero torque, damping only) until the operator's start, in place of" << std::endl;
     std::cout << "                  moving to the default pose at once; exit with status 75 when the operator's stop ended it" << std::endl;
+    std::cout << "  --stay-up: begin with the robot limp (zero torque, no damping) and stay up when the operator stops the policy:" << std::endl;
+    std::cout << "             a stop holds the robot damped, or limp if it says so, until the next start (zmq_manager input)" << std::endl;
     std::cout << "  --max-close-ratio <value>: set initial hand max close ratio (0.2-1.0; default: 1.0 = full closure)" << std::endl;
     std::cout << "                             0.2 = limited (80% open), 1.0 = full closure allowed" << std::endl;
     std::cout << "                             Keyboard controls: x/c = +/- 0.1 (always available)" << std::endl;
@@ -4287,6 +4469,7 @@ int main(int argc, char const* argv[]) {
   double initial_max_close_ratio = 1.0; // default allows full closure, use --max-close-ratio to limit
   MotorGainScaleConfig motor_gain_scales;
   bool start_damped = false; // --start-damped: hold the robot damped until the operator's start
+  bool stay_up = false;      // --stay-up: begin limp, and hold the robot passive at the operator's stop in place of ending
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
@@ -4451,6 +4634,8 @@ int main(int argc, char const* argv[]) {
       }
     } else if (std::string(argv[i]) == "--start-damped") {
       start_damped = true;
+    } else if (std::string(argv[i]) == "--stay-up") {
+      stay_up = true;
     } else if (std::string(argv[i]) == "--enable-csv-logs") {
       enableCsvLogs = true;
       std::cout << "[INFO] CSV logging enabled" << std::endl;
@@ -4562,9 +4747,19 @@ int main(int argc, char const* argv[]) {
     initial_compliance,
     initial_max_close_ratio,
     motor_gain_scales,
-    start_damped
+    start_damped,
+    stay_up
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
+
+  // A program that stays up is ended from outside (Ctrl+C, or whatever keeps it
+  // being told to end).  Left to the default, that kills it with the motors on
+  // whatever they were last sent; so the request is noted, and the program ends
+  // as it does at any stop: by Stop(), which leaves the robot damped.
+  if (stay_up) {
+    std::signal(SIGINT, NoteQuitRequest);
+    std::signal(SIGTERM, NoteQuitRequest);
+  }
   
   // Main application loop - check both operator_state.stop and ROS2 status if using ROS2
 #if HAS_ROS2
@@ -4576,10 +4771,10 @@ int main(int argc, char const* argv[]) {
       std::cout << "[INFO] ROS2 shutdown detected (Ctrl+C)" << std::endl;
     }
   } else {
-    while (!custom.operator_state.stop) { sleep(0.02); }
+    while (!custom.operator_state.stop && !g_quit_requested) { sleep(0.02); }
   }
 #else
-  while (!custom.operator_state.stop) { sleep(0.02); }
+  while (!custom.operator_state.stop && !g_quit_requested) { sleep(0.02); }
 #endif
   
   std::cout << "[DEBUG] Stopping G1Deploy..." << std::endl;

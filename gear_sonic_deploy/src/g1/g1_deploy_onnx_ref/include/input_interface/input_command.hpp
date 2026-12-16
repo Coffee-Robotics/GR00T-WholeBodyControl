@@ -29,7 +29,7 @@
  * @brief Wire format for the ZMQ "command" topic.
  *
  * Packed binary layout sent by the remote controller:
- *   { start: bool, stop: bool, planner: bool, delta_heading?: f32/f64 }
+ *   { start: bool, stop: bool, planner: bool, limp?: bool, delta_heading?: f32/f64 }
  *
  * Multiple messages between two update() calls are accumulated using OR logic
  * for start/stop (so a transient pulse is never lost), while the planner flag
@@ -40,6 +40,9 @@ struct CommandMessage {
   bool stop = false;      ///< When true, request an emergency / graceful stop.
   bool planner = false;   ///< true  → planner mode  (use planner topic for locomotion)
                           ///< false → streamed-motion mode  (use pose topic)
+  /// Optional, read with a stop by a controller started with --stay-up: true leaves
+  /// the robot limp (zero torque, no damping), false or absent holds it damped.
+  bool limp = false;
   /// Optional absolute heading override (radians).  When set, the value is
   /// written directly into HeadingState.delta_heading.
   std::optional<double> delta_heading;

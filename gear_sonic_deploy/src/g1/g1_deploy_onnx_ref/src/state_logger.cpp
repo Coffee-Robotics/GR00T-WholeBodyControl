@@ -172,6 +172,12 @@ bool StateLogger::LogPostState(const std::span<double>& token_state, int encoder
 }
 
 size_t StateLogger::capacity() const { return capacity_; }
+
+void StateLogger::ClearHistory() {
+  std::lock_guard<std::mutex> lock(ring_mutex_);
+  start_ = 0;
+  size_ = 0;
+}
 size_t StateLogger::size() const {
   std::lock_guard<std::mutex> lock(ring_mutex_);
   return size_;

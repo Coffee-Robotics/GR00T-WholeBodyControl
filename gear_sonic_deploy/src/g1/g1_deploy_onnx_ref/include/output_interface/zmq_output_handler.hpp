@@ -229,7 +229,32 @@ public:
         }
     }
 
+    /**
+     * @brief Publish the control loop's state as a msgpack map {"mode": <name>} on
+     *        the topic "g1_mode", at most MODE_REPUBLISH_HZ times a second and at
+     *        once when it changes.
+     */
+    void publish_mode(const std::string& mode) override {
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(now - mode_last_publish_time_).count();
+        if (mode == mode_last_published_ && elapsed < 1.0 / MODE_REPUBLISH_HZ) { return; }
+        msgpack::sbuffer sbuf;
+        msgpack::packer<msgpack::sbuffer> pk(&sbuf);
+        pk.pack_map(1);
+        pk.pack("mode");
+        pk.pack(mode);
+        send_zmq_message(mode_topic_, sbuf);
+        mode_last_published_ = mode;
+        mode_last_publish_time_ = now;
+    }
+
 private:
+    // -- Control-loop state (see publish_mode) --
+    static constexpr double MODE_REPUBLISH_HZ = 10.0;
+    const std::string mode_topic_ = "g1_mode";
+    std::string mode_last_published_;
+    std::chrono::steady_clock::time_point mode_last_publish_time_;
+
     zmq::context_t realtime_debug_context_;                ///< ZMQ context (1 I/O thread).
     std::unique_ptr<zmq::socket_t> realtime_debug_socket_; ///< ZMQ PUB socket.
 
