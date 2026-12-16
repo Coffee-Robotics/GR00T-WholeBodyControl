@@ -107,6 +107,17 @@ public:
      */
     virtual void publish_config() {}
 
+    /**
+     * @brief Say which state the control loop is in ("limp", "damped", "rising",
+     *        "stood" or "running").
+     *
+     * The state published by publish() goes out only while the policy runs, so a
+     * listener cannot tell a controller that is holding the robot passive from one
+     * that is not there.  With --stay-up this is called on every control tick, in
+     * every state.  Interfaces that have nowhere to say it do nothing.
+     */
+    virtual void publish_mode(const std::string& /*mode*/) {}
+
 protected:
 
     /**

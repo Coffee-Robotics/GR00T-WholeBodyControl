@@ -162,6 +162,7 @@ class ZMQManager : public InputInterface {
       report_temperature_flag_ = false;
       start_control_ = false;
       stop_control_ = false;
+      stop_limp_ = false;
       
       // Handle stdin shortcuts
       char ch;
@@ -236,6 +237,7 @@ class ZMQManager : public InputInterface {
           }
           if (latest_command_.stop) {
             stop_control_ = true;
+            stop_limp_ = latest_command_.limp;
           }
 
           // Handle mode switching
@@ -299,7 +301,34 @@ class ZMQManager : public InputInterface {
     // Start / stop requests from the command topic, for --start-damped.
     bool StartRequested() const override { return start_control_; }
     bool StopRequested() const override { return stop_control_; }
-    void ClearStopRequest() override { stop_control_ = false; }
+    void ClearStopRequest() override { stop_control_ = false; stop_limp_ = false; }
+
+    // For --stay-up: what the stop says of limp, a start acted on a tick late,
+    // and everything here put back as it is when the process has just started.
+    bool StopAsksLimp() const override { return stop_limp_; }
+    void InjectStart() override { start_control_ = true; }
+    void ResetForNewRun() override {
+      ResetSharedInputs();
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        latest_command_ = CommandMessage{};
+      }
+      {
+        std::lock_guard<std::mutex> lock(planner_mutex_);
+        latest_planner_message_.valid = false;
+        latest_planner_message_.timestamp = {};
+      }
+      emergency_stop_ = false;
+      report_temperature_flag_ = false;
+      start_control_ = false;
+      stop_control_ = false;
+      stop_limp_ = false;
+      active_mode_ = ManagedMode::PLANNER;
+      is_planner_ready_ = false;
+      switch_from_teleop_to_planner_ = false;
+      last_has_vr_3point_control_ = false;
+      if (pose_interface_) { pose_interface_->ResetForNewRun(); }
+    }
 
     void handle_input(MotionDataReader& motion_reader,
                       std::shared_ptr<const MotionSequence>& current_motion,
@@ -686,11 +715,12 @@ class ZMQManager : public InputInterface {
       
       if (hdr.fields.empty() || bufs.empty()) return;
       
-      int start_idx = -1, stop_idx = -1, planner_idx = -1;
+      int start_idx = -1, stop_idx = -1, planner_idx = -1, limp_idx = -1;
       for (size_t i = 0; i < hdr.fields.size(); ++i) {
         if (hdr.fields[i].name == "start") start_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "stop") stop_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "planner") planner_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "limp") limp_idx = static_cast<int>(i);
       }
       
       if (start_idx < 0 || stop_idx < 0 || planner_idx < 0) {
@@ -756,6 +786,26 @@ class ZMQManager : public InputInterface {
           cmd.planner = (val != 0);
         }
       }
+
+      // Decode limp (optional: with a stop, leave the robot limp rather than damped)
+      if (limp_idx >= 0 && static_cast<size_t>(limp_idx) < bufs.size()) {
+        const auto& limp_buf = bufs[limp_idx];
+        const auto& limp_field = hdr.fields[limp_idx];
+        if (limp_field.dtype == "bool" || limp_field.dtype == "u8") {
+          uint8_t val = 0;
+          if (limp_buf.size >= sizeof(uint8_t)) {
+            std::memcpy(&val, limp_buf.data, sizeof(uint8_t));
+            cmd.limp = (val != 0);
+          }
+        } else if (limp_field.dtype == "i32") {
+          int32_t val = 0;
+          if (limp_buf.size >= sizeof(int32_t)) {
+            std::memcpy(&val, limp_buf.data, sizeof(int32_t));
+            if (needs_swap) val = byte_swap(val);
+            cmd.limp = (val != 0);
+          }
+        }
+      }
       
       // Update buffer with OR logic to accumulate start/stop signals
       std::lock_guard<std::mutex> lock(command_mutex_);
@@ -764,11 +814,13 @@ class ZMQManager : public InputInterface {
       if (!latest_command_.valid) {
         latest_command_.start = false;
         latest_command_.stop = false;
+        latest_command_.limp = false;
       }
       
       // Accumulate start/stop with OR logic
       latest_command_.start = latest_command_.start || cmd.start;
       latest_command_.stop = latest_command_.stop || cmd.stop;
+      if (cmd.stop) { latest_command_.limp = cmd.limp; }   // what the latest stop said of limp
       latest_command_.planner = cmd.planner;  // Overwrite (mode should be latest)
       latest_command_.valid = true;
       
@@ -1288,6 +1340,7 @@ class ZMQManager : public InputInterface {
     bool report_temperature_flag_ = false;  ///< Set by 'F'/'f' keyboard shortcut.
     bool start_control_ = false;   ///< Start request from command message.
     bool stop_control_ = false;    ///< Stop request from command message.
+    bool stop_limp_ = false;       ///< With it: leave the robot limp rather than damped (--stay-up).
 
     /// True once the planner has been initialised and is generating motions.
     bool is_planner_ready_ = false;

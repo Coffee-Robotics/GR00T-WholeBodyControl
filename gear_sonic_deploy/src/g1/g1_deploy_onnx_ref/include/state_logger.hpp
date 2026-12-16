@@ -185,6 +185,13 @@ class StateLogger {
   bool LogPostState(const std::span<double>& token_state, int encoder_mode = -2, const std::string& motion_name = "", bool play = false);
 
   size_t capacity() const;
+
+  /// Forget every entry logged so far, so that the next GetLatest() pads with zero
+  /// entries exactly as it does in a process that has just started.  For a controller
+  /// that starts its policy again without ending (--stay-up): the policy's observation
+  /// history must not hold the previous run's last ticks.  The entry index goes on
+  /// counting and the CSV files are left as they are.
+  void ClearHistory();
   size_t size() const;
 
   // Returns copies of the latest n entries (up to available size)

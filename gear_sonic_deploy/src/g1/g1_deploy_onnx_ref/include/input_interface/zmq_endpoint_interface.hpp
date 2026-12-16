@@ -180,6 +180,18 @@ public:
     // Flag to trigger safety reset in handle_input
     bool trigger_safety_reset = false;
 
+    /// Put the interface back as it is in a process that has just started
+    /// (--stay-up): not streaming, no stream buffered, nothing pending.
+    void ResetForNewRun() override {
+        ResetSharedInputs();
+        use_zmq_stream = false;
+        trigger_safety_reset = false;
+        ResetStreamedMotion();
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        has_new_data_ = false;
+        buffered_buffers_.clear();
+    }
+
     // Update is called each frame - read keyboard and check for network data
     void update() override {
         // Check for safety reset trigger from manager

@@ -128,6 +128,23 @@ public:
     /// nothing is running that a stop could end.
     virtual void ClearStopRequest() {}
 
+    /// With a stop request: whether the operator asked for the robot to be left
+    /// limp (zero torque, no damping) rather than held damped.  Read with
+    /// --stay-up.  Interfaces that cannot say return false.
+    virtual bool StopAsksLimp() const { return false; }
+
+    /// Act on a start as if the operator's request had arrived on this tick.
+    /// Called once the robot stands, for a start that was asked for while it was
+    /// held passive (--stay-up): handle_input() then starts the policy without
+    /// waiting for the sender to ask again.
+    virtual void InjectStart() {}
+
+    /// Put the interface back as it is in a process that has just started, for a
+    /// controller that starts its policy again without ending (--stay-up).  The
+    /// base version clears what every interface shares; sub-classes add their
+    /// own state.  Called from the input thread, between runs.
+    virtual void ResetForNewRun() { ResetSharedInputs(); }
+
     virtual InputType GetType() {
       return type_;
     }
@@ -494,6 +511,30 @@ public:
 protected:
     /// Protected default constructor – only concrete sub-classes may instantiate.
     InputInterface() = default;
+
+    /// Clear the capability flags and data buffers below, and a pending safety
+    /// reset: nothing of a previous run's VR targets, upper-body targets, hand
+    /// poses or tokens is left to be read.  The keyboard-set compliance and hand
+    /// max-close ratio are the operator's settings and are kept.
+    void ResetSharedInputs() {
+        reset_to_safe_state_.store(false, std::memory_order_release);
+        has_vr_3point_control_ = false;
+        has_vr_5point_control_ = false;
+        has_hand_joints_ = false;
+        has_external_token_state_ = false;
+        has_upper_body_control_ = false;
+        has_upper_body_direct_share_ = false;
+        upper_body_direct_share_.Clear();
+        vr_3point_position_.Clear();
+        vr_3point_orientation_.Clear();
+        vr_5point_position_.Clear();
+        vr_5point_orientation_.Clear();
+        upper_body_joint_positions_.Clear();
+        upper_body_joint_velocities_.Clear();
+        left_hand_joint_.Clear();
+        right_hand_joint_.Clear();
+        external_token_state_.Clear();
+    }
 
     // Non-copyable, non-movable (instances are managed via unique_ptr).
     InputInterface(const InputInterface&) = delete;
