@@ -158,6 +158,7 @@
 
 // Error monitor
 #include "../include/error_monitor.hpp"
+#include "../include/stand_back.hpp"
 
 #include "audio_thread/audio_thread.hpp"
 
@@ -323,6 +324,12 @@ class G1Deploy {
     bool damped_announced_ = false;
     // --stay-up: the operator's stop ends the run, not the program (see EndRun).
     bool stay_up_;                                  ///< --stay-up: begin LIMP; a stop holds the robot passive.
+    /// --stand-back-deg: the reference pose tipped back about the ankles while the robot is asked to
+    /// stand still, so that its weight is over its feet and not forward of its ankles (stand_back.hpp).
+    StandBack stand_back_;
+    /// Where the ankle pitch joints are in the reference's joint order (IsaacLab's): the motors
+    /// left_ankle_pitch_joint (4) and right_ankle_pitch_joint (10), by mujoco_to_isaaclab.
+    static constexpr std::array<int, 2> kStandBackAnkles = {13, 14};
     static constexpr int kHoldDamped = 1;
     static constexpr int kHoldLimp = 2;
     std::atomic<int> passive_request_{0};           ///< Set by Input(), acted on by Control(): 0, kHoldDamped or kHoldLimp.
@@ -703,6 +710,7 @@ class G1Deploy {
 
         // Calculate new reference root rotation with heading applied
         auto new_ref_root_rot = quat_mul_d(apply_delta_heading, ref_data_root_rot_array);
+        new_ref_root_rot = StandBack::TippedBack(new_ref_root_rot, stand_back_.Now());
 
         // Calculate relative rotation based on orientation_mode:
         //   0: full base quaternion (motion_anchor_ori_b)
@@ -836,6 +844,7 @@ class G1Deploy {
               target_buffer.begin() + frame_offset
             );
           }
+          stand_back_.AddToAnkles(target_buffer.data() + frame_offset, 29, kStandBackAnkles);
 
         // If body part indexes are not empty, gather only the needed joints
         } else {
@@ -844,6 +853,9 @@ class G1Deploy {
           for (size_t i = 0; i < joint_indexes.size(); i++) {
             size_t body_part_index = joint_indexes[i];
             needed_joints_pos[i] = motion_joint_pos[body_part_index];
+            for (int ankle : kStandBackAnkles) {
+              if (static_cast<int>(body_part_index) == ankle) { needed_joints_pos[i] += stand_back_.Now(); }
+            }
           }
           std::copy(
             needed_joints_pos.begin(),
@@ -2223,7 +2235,8 @@ class G1Deploy {
       double initial_max_close_ratio = 1.0,
       MotorGainScaleConfig motor_gain_scales = {},
       bool start_damped = false,
-      bool stay_up = false)
+      bool stay_up = false,
+      double stand_back_deg = 0.0)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2237,6 +2250,7 @@ class G1Deploy {
         program_state_(stay_up ? ProgramState::LIMP : start_damped ? ProgramState::DAMPED : ProgramState::INIT),
         start_damped_(start_damped && !stay_up),
         stay_up_(stay_up),
+        stand_back_(stand_back_deg * M_PI / 180.0),
         motor_gain_scales_(motor_gain_scales),
         last_action {0.0},
         last_left_hand_action {0.0},
@@ -2893,6 +2907,7 @@ class G1Deploy {
       movement_state_buffer_.SetData(MovementState());
       last_movement_state_ = MovementState(static_cast<int>(LocomotionMode::IDLE), {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, -1.0f, -1.0f);
       replan_interval_counter_ = 0.0f;
+      stand_back_.Reset();
       idle_readapt_stored_ = false;
       idle_readapt_state_ = IdleReadaptState::IDLE;
       for (auto& motion : motion_reader_.motions) { motion->SetEncodeMode(initial_encoder_mode_); }
@@ -4237,6 +4252,15 @@ class G1Deploy {
             // Must run before any orientation observation functions
             UpdateHeadingState();
 
+            // --stand-back-deg: how far back the reference is tipped this tick. Only while the planner
+            // makes the reference and is asked to stand still; it comes in and goes out at a steady rate.
+            {
+              auto movement = movement_state_buffer_.GetDataWithTime().data;
+              const bool standing = planner_ && planner_->planner_state_.enabled &&
+                                    (!movement || movement->locomotion_mode == static_cast<int>(LocomotionMode::IDLE));
+              stand_back_.Step(control_dt_, standing);
+            }
+
             // Gather all observations using modular functions
             // This may update token_state_data_ with encoder output (if encoder is used)
             if (!GatherObservations()) {
@@ -4482,6 +4506,9 @@ int main(int argc, char const* argv[]) {
     std::cout << "                  moving to the default pose at once; exit with status 75 when the operator's stop ended it" << std::endl;
     std::cout << "  --stay-up: begin with the robot limp (zero torque, no damping) and stay up when the operator stops the policy:" << std::endl;
     std::cout << "             a stop holds the robot damped, or limp if it says so, until the next start (zmq_manager input)" << std::endl;
+    std::cout << "  --stand-back-deg <deg>: while the planner is asked to stand still, tip the reference pose back this many" << std::endl;
+    std::cout << "                          degrees about the ankles (0-10; default 0), so the weight is over the feet; it" << std::endl;
+    std::cout << "                          comes in and goes out over a second" << std::endl;
     std::cout << "  --max-close-ratio <value>: set initial hand max close ratio (0.2-1.0; default: 1.0 = full closure)" << std::endl;
     std::cout << "                             0.2 = limited (80% open), 1.0 = full closure allowed" << std::endl;
     std::cout << "                             Keyboard controls: x/c = +/- 0.1 (always available)" << std::endl;
@@ -4531,6 +4558,7 @@ int main(int argc, char const* argv[]) {
   MotorGainScaleConfig motor_gain_scales;
   bool start_damped = false; // --start-damped: hold the robot damped until the operator's start
   bool stay_up = false;      // --stay-up: begin limp, and hold the robot passive at the operator's stop in place of ending
+  double stand_back_deg = 0.0;  // --stand-back-deg: tip the reference back about the ankles while standing still
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
@@ -4707,6 +4735,23 @@ int main(int argc, char const* argv[]) {
       start_damped = true;
     } else if (std::string(argv[i]) == "--stay-up") {
       stay_up = true;
+    } else if (std::string(argv[i]) == "--stand-back-deg") {
+      if (i + 1 >= argc) {
+        std::cerr << "Error: --stand-back-deg needs a number of degrees" << std::endl;
+        return 1;
+      }
+      try {
+        stand_back_deg = std::stod(argv[++i]);
+      } catch (const std::exception&) {
+        std::cerr << "Error: --stand-back-deg needs a number of degrees, not " << argv[i] << std::endl;
+        return 1;
+      }
+      if (stand_back_deg < 0.0 || stand_back_deg > 10.0) {
+        std::cerr << "Error: --stand-back-deg is from 0 to 10 degrees" << std::endl;
+        return 1;
+      }
+      std::cout << "[INFO] Standing still, the reference is tipped back " << stand_back_deg
+                << " degrees about the ankles" << std::endl;
     } else if (std::string(argv[i]) == "--enable-csv-logs") {
       enableCsvLogs = true;
       std::cout << "[INFO] CSV logging enabled" << std::endl;
@@ -4840,7 +4885,8 @@ int main(int argc, char const* argv[]) {
     initial_max_close_ratio,
     motor_gain_scales,
     start_damped,
-    stay_up
+    stay_up,
+    stand_back_deg
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
 
