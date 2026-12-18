@@ -160,6 +160,7 @@
 // Error monitor
 #include "../include/error_monitor.hpp"
 #include "../include/stand_back.hpp"
+#include "../include/smooth_rise.hpp"
 
 #include "audio_thread/audio_thread.hpp"
 
@@ -349,6 +350,10 @@ class G1Deploy {
     std::array<float, G1_NUM_MOTOR> direct_shares_{};
     std::array<float, G1_NUM_MOTOR> direct_targets_{};
     StartBlend<G1_NUM_MOTOR> start_blend_;  ///< Eases joint targets from the held pose into the policy's after start.
+    /// --smooth-rise: the rise to the default pose (INIT) as a path from where each joint was as it began,
+    /// eased in and out, in place of a pull toward the default pose that grows (smooth_rise.hpp).
+    bool smooth_rise_on_;
+    SmoothRise<G1_NUM_MOTOR> smooth_rise_;
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
     std::array<double, 7> last_right_hand_action;
@@ -2239,7 +2244,8 @@ class G1Deploy {
       bool start_damped = false,
       bool stay_up = false,
       double stand_back_deg = 0.0,
-      double start_blend_time = 0.0)
+      double start_blend_time = 0.0,
+      bool smooth_rise = false)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2256,6 +2262,7 @@ class G1Deploy {
         stand_back_(stand_back_deg * M_PI / 180.0),
         motor_gain_scales_(motor_gain_scales),
         start_blend_(start_blend_time),
+        smooth_rise_on_(smooth_rise),
         last_action {0.0},
         last_left_hand_action {0.0},
         last_right_hand_action {0.0},
@@ -2292,6 +2299,10 @@ class G1Deploy {
       if (start_blend_.Duration() > 0.0) {
         std::cout << "[INFO] Start blend: joint targets ease from the held pose into the policy's over "
                   << start_blend_.Duration() << " s after control starts" << std::endl;
+      }
+      if (smooth_rise_on_) {
+        std::cout << "[INFO] Smooth rise: each joint goes to the default pose along a path from where it was as the rise "
+                  << "began, eased in and out over " << duration_ << " s" << std::endl;
       }
       
       // Initialize ChannelFactory
@@ -2970,13 +2981,22 @@ class G1Deploy {
         motor_command_tmp.kp.at(i) = kps[i];
         motor_command_tmp.kd.at(i) = kds[i];
       }
+      // --smooth-rise: where each joint is as this rise begins, for the path from there.
+      if (smooth_rise_on_ && time_ <= 0.0) {
+        std::array<double, G1_NUM_MOTOR> from{};
+        for (int i = 0; i < G1_NUM_MOTOR; i++) {
+          from[i] = ls->motor_state()[i].q();
+        }
+        smooth_rise_.Begin(from);
+      }
       time_ += control_dt_;
       if (time_ < duration_) {
         for (int i = 0; i < G1_NUM_MOTOR; i++) {
           double ratio = std::clamp(time_ / duration_, 0.0, 1.0);
           double current_pos = ls->motor_state()[i].q();
-          motor_command_tmp.q_target.at(i) =
-              static_cast<float>(current_pos * (1.0 - ratio) + default_angles[i] * ratio);
+          motor_command_tmp.q_target.at(i) = static_cast<float>(
+              smooth_rise_on_ ? smooth_rise_.Target(i, default_angles[i], time_, duration_)
+                              : current_pos * (1.0 - ratio) + default_angles[i] * ratio);
         }
         dex3_hands_.close(true);
         dex3_hands_.close(false);
@@ -4504,6 +4524,8 @@ int main(int argc, char const* argv[]) {
     std::cout << "      with Kp scaled by the factor (default: none, every motor takes the policy's action)." << std::endl;
     std::cout << "      An input may say how far each joint is to be (upper_body_direct, 17 values from 0 to 1)" << std::endl;
     std::cout << "  --upper-body-direct-kd <motors>=<factor>: scale Kd of motors while they are driven that way" << std::endl;
+    std::cout << "  --smooth-rise: rise to the default pose along a path from where each joint was as the rise began," << std::endl;
+    std::cout << "                 eased in and out over the rise, in place of a pull toward it that grows" << std::endl;
     std::cout << "  --start-blend-time <seconds>: ease joint targets from the held pose into the policy's over this" << std::endl;
     std::cout << "                                long after control starts (0-10; default: 0 = switch at once)" << std::endl;
     std::cout << "  --zmq-host <host>: ZMQ server host (default: localhost)" << std::endl;
@@ -4577,6 +4599,7 @@ int main(int argc, char const* argv[]) {
   bool stay_up = false;      // --stay-up: begin limp, and hold the robot passive at the operator's stop in place of ending
   double stand_back_deg = 0.0;  // --stand-back-deg: tip the reference back about the ankles while standing still
   double start_blend_time = 0.0; // default switches to the policy's targets at once, use --start-blend-time to ease in
+  bool smooth_rise = false;      // --smooth-rise: rise to the default pose along a path from where the joints were
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
@@ -4753,6 +4776,8 @@ int main(int argc, char const* argv[]) {
       start_damped = true;
     } else if (std::string(argv[i]) == "--stay-up") {
       stay_up = true;
+    } else if (std::string(argv[i]) == "--smooth-rise") {
+      smooth_rise = true;
     } else if (std::string(argv[i]) == "--stand-back-deg") {
       if (i + 1 >= argc) {
         std::cerr << "Error: --stand-back-deg needs a number of degrees" << std::endl;
@@ -4923,7 +4948,8 @@ int main(int argc, char const* argv[]) {
     start_damped,
     stay_up,
     stand_back_deg,
-    start_blend_time
+    start_blend_time,
+    smooth_rise
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
 
